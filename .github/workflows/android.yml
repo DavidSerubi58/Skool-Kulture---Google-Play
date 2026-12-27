@@ -1,0 +1,160 @@
+# Builds the Skool Kulture Android app (APK) on every push to main, or by hand from the Actions tab.
+# Download it from the run's page: Artifacts > SkoolKulture-android.
+# If the build fails, the reason is shown at the top of the run's page (Annotations).
+#
+# For Google Play: add these repository secrets (Settings > Secrets and variables > Actions)
+# and the workflow also makes SkoolKulture-release.aab for the Play Console.
+# The "Make upload key" workflow (make-upload-key.yml) creates the key for you.
+#   ANDROID_KEYSTORE_BASE64   your upload keystore (.jks), base64-encoded
+#   ANDROID_KEYSTORE_PASSWORD
+#   ANDROID_KEY_ALIAS
+#   ANDROID_KEY_PASSWORD
+name: Android app
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    env:
+      KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Check the Android SDK
+        run: |
+          # GitHub's Ubuntu machines come with the Android SDK; Gradle fetches anything missing.
+          sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          if [ -z "$sdk" ] || [ ! -d "$sdk" ]; then
+            echo "::error title=Android SDK missing::This machine has no Android SDK (ANDROID_HOME is not set)."
+            exit 1
+          fi
+          echo "Android SDK: $sdk"
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+          ls "$sdk/platforms" 2>/dev/null || true
+          lic=$(ls -d "$sdk"/cmdline-tools/*/bin 2>/dev/null | sort | tail -n 1)
+          if [ -n "$lic" ]; then yes | "$lic/sdkmanager" --licenses > /dev/null 2>&1 || true; fi
+
+      - name: Find the Skool Kulture project
+        run: |
+          # Works whether the files are at the top of the repo, inside a folder,
+          # or were uploaded as a single .zip that was never unpacked.
+          dir=""
+          if [ -f scripts/build.py ]; then dir="."; fi
+          if [ -z "$dir" ]; then
+            f=$(find . -path ./.git -prune -o -path ./.unzipped -prune -o -path '*/scripts/build.py' -print | head -n 1)
+            [ -n "$f" ] && dir=$(dirname "$(dirname "$f")")
+          fi
+          if [ -z "$dir" ]; then
+            z=$(find . -path ./.git -prune -o -name 'SkoolKulture-github*.zip' -print | head -n 1)
+            [ -z "$z" ] && z=$(find . -path ./.git -prune -o -name 'SkulBuk-github*.zip' -print | head -n 1)
+            [ -z "$z" ] && z=$(find . -path ./.git -prune -o -iname '*.zip' -print | head -n 1)
+            if [ -n "$z" ]; then
+              echo "Unpacking $z"
+              mkdir -p .unzipped && unzip -q -o "$z" -d .unzipped
+              f=$(find .unzipped -path '*/scripts/build.py' | head -n 1)
+              [ -n "$f" ] && dir=$(dirname "$(dirname "$f")")
+            fi
+          fi
+          if [ -z "$dir" ]; then
+            echo "::error title=Skool Kulture files not found::Upload SkoolKulture-github.zip (or its contents) to the top of the repository."
+            find . -path ./.git -prune -o -type f -print | head -n 60
+            exit 1
+          fi
+          if [ ! -f "$dir/android/gradlew" ]; then
+            echo "::error title=Old Skool Kulture package::This repository has an older SkoolKulture-github.zip without the Android Gradle wrapper. Upload the new SkoolKulture-github.zip (same name, so it replaces the old one)."
+            exit 1
+          fi
+          echo "Project folder: $dir"
+          echo "PROJECT_DIR=$dir" >> "$GITHUB_ENV"
+
+      - name: Build the app content
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set -o pipefail
+          { python3 scripts/build.py && node tests/check_content.js && python3 scripts/build_android.py; } 2>&1 | tee "$RUNNER_TEMP/content.log"
+
+      - name: Build debug APK
+        working-directory: ${{ env.PROJECT_DIR }}/android
+        run: |
+          chmod +x gradlew
+          set -o pipefail
+          ./gradlew --no-daemon --stacktrace assembleDebug 2>&1 | tee "$RUNNER_TEMP/gradle.log"
+          mkdir -p ../out
+          cp app/build/outputs/apk/debug/app-debug.apk ../out/SkoolKulture-debug.apk
+
+      - name: Build signed release (only when the signing secrets are set)
+        if: env.KEYSTORE_B64 != ''
+        working-directory: ${{ env.PROJECT_DIR }}/android
+        env:
+          SKULBUK_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          SKULBUK_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          SKULBUK_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          for v in SKULBUK_KEYSTORE_PASSWORD SKULBUK_KEY_ALIAS SKULBUK_KEY_PASSWORD; do
+            if [ -z "${!v}" ]; then
+              echo "::error title=Signing secret missing::Add the secrets ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD (Settings > Secrets and variables > Actions)."
+              exit 1
+            fi
+          done
+          echo "$KEYSTORE_B64" | tr -d ' \r\n' | base64 --decode > "$RUNNER_TEMP/upload.jks"
+          export SKULBUK_KEYSTORE="$RUNNER_TEMP/upload.jks"
+          set -o pipefail
+          ./gradlew --no-daemon assembleRelease bundleRelease 2>&1 | tee "$RUNNER_TEMP/release.log"
+          cp app/build/outputs/apk/release/app-release.apk ../out/SkoolKulture-release.apk
+          cp app/build/outputs/bundle/release/app-release.aab ../out/SkoolKulture-release.aab
+          rm -f "$RUNNER_TEMP/upload.jks"
+
+      - name: Upload app
+        uses: actions/upload-artifact@v4
+        with:
+          name: SkoolKulture-android
+          path: ${{ env.PROJECT_DIR }}/out/
+          retention-days: 30
+
+      - name: Explain the failure
+        if: failure()
+        run: |
+          # Put the end of the log of whichever step failed at the top of the run page.
+          for f in content gradle release; do
+            [ -s "$RUNNER_TEMP/$f.log" ] && log="$RUNNER_TEMP/$f.log"
+          done
+          if [ -n "$log" ]; then
+            msg=$(grep -v '^\s*at ' "$log" | tail -n 25)
+          else
+            msg="A setup step failed before the build started. Open the android job and look at the step with the red cross."
+          fi
+          { echo "### Android build failed"; echo '```'; echo "$msg"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          enc=$(printf '%s' "$msg" | sed ':a;N;$!ba;s/%/%25/g;s/\r//g;s/\n/%0A/g')
+          echo "::error title=Android build failed::$enc"
+
+      - name: Done
+        run: |
+          {
+            echo "### Done - download **SkoolKulture-android** under Artifacts on this page and unzip it"
+            echo "- SkoolKulture-debug.apk: install on your phone to test"
+            if [ -n "$KEYSTORE_B64" ]; then
+              echo "- **SkoolKulture-release.aab**: upload this to the Google Play Console"
+            else
+              echo "- No .aab yet: add the signing secrets (run the **Make upload key** workflow first)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
